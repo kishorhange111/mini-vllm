@@ -8,29 +8,29 @@ and **automatic prefix caching**. It serves GPT-2 from a hand-written forward pa
 output is checked to be **token-for-token identical to plain sequential decoding**,
 including under memory pressure that forces preemption.
 
-## Pieces
+## How it works
 
-| file | what it does |
-|---|---|
-| [`blocks.py`](src/minivllm/blocks.py) | KV memory as a pool of fixed-size blocks with reference counts. Each sequence has a block table, so memory grows one block at a time instead of reserving `max_len`. Full blocks are keyed by a hash of their tokens chained with the parent block's hash; a later prompt with the same prefix **reuses** them. Freed cached blocks are evicted LRU-first, and only after every uncached free block is gone |
-| [`model.py`](src/minivllm/model.py) | GPT-2 on a **ragged batch**. All new tokens of all sequences (prefill chunks and single decode tokens) are flattened into one matrix, so the projections and MLP are one large matmul per layer. K/V are written straight into pool slots. Attention gathers each sequence's context through its block table, with decode and prefill sequences attended as separate groups so short queries aren't padded to long ones |
-| [`engine.py`](src/minivllm/engine.py) | The scheduler. Each step gives every sequence `len(tokens) − n_cached` tokens, capped by a token budget, which treats prefill and decode alike as in vLLM V1 / Sarathi. Running sequences go first. If one needs a block and none is free, the *newest* running sequence is **preempted** (blocks freed, recomputed later, often from the prefix cache). Then waiting sequences are admitted FCFS. `policy="static"` is the baseline: a batch is admitted only when the previous one has finished entirely, and it may fill every slot |
+- **Memory** ([`blocks.py`](src/minivllm/blocks.py)). The KV cache is a pool of fixed-size,
+  reference-counted blocks. A sequence grows one block at a time instead of reserving its
+  maximum length. Full blocks are keyed by a hash of their tokens and everything before them,
+  so a later prompt with the same prefix reuses them.
+- **Scheduling** ([`scheduler.py`](src/minivllm/scheduler.py)). Each step gives every running
+  sequence the tokens it still has to compute, within a token budget, so prompt chunks and
+  decode tokens share a batch. If memory runs out, the newest sequence is preempted and
+  recomputed later. `policy="static"` is the baseline: a full batch is admitted only when the
+  previous one has finished.
+- **Model** ([`model.py`](src/minivllm/model.py)). The new tokens of all sequences are
+  flattened into one matrix, so each projection and MLP is a single matmul. Attention gathers
+  each sequence's context through its block table.
+- **Serving loop** ([`engine.py`](src/minivllm/engine.py)). Runs the steps, for a list of
+  requests (`generate`) or for live traffic (`serve`).
 
-## Tests
+```python
+from minivllm import Engine, PagedGPT2
 
-They run on CPU, with a random GPT-2 in float64. They check:
-- paged, chunked prefill plus decode equals a plain causal forward;
-- **engine output equals sequential greedy decoding for 20 mixed requests** under four
-  configurations: ample memory, a pool small enough to force preemption and chunking (the
-  test asserts preemption happened), static batching, and prefix caching off;
-- a shared 32-token prompt is computed once: four later requests take 128 tokens from the
-  prefix cache, and the saving in computed tokens is exactly that;
-- with one long request among short ones, continuous batching needs fewer steps than
-  static batching;
-- allocator reference counts, LRU eviction order and the free/used invariant;
-- a static batch fills every slot whatever the token budget, and the next batch waits for it;
-- live serving produces the same tokens, with consistent timestamps;
-- a request larger than the whole pool raises instead of hanging.
+engine = Engine(PagedGPT2.from_pretrained("gpt2"), num_blocks=4096, max_seqs=32)
+outputs = engine.generate([(prompt_token_ids, 64)])
+```
 
 ## Results (Tesla T4, Colab)
 
@@ -81,13 +81,22 @@ running. `policy="static-capped"` reproduces it (364 tok/s). Those results are k
 
 ## Run it
 
-Open [`notebooks/benchmark_suite_colab.ipynb`](notebooks/benchmark_suite_colab.ipynb) in
-Colab and run all cells, or:
-
 ```
-pytest -q                                                     # CPU
-python -m minivllm.suite fair live budget report --out results/my-run   # GPU, resumable
+pip install -e ".[dev]"
+pytest
 ```
 
-[`suite.py`](src/minivllm/suite.py) describes each benchmark. Live-traffic rates are set from
-the static capacity measured on the same GPU, and the headline load was fixed before the run.
+The tests need no GPU. They use a tiny random GPT-2 in float64 and check that the engine
+produces the same tokens as sequential decoding with ample memory, with a pool small enough to
+force preemption, with static batching, and without the prefix cache. They also rebuild the
+published tables from the raw data.
+
+The benchmarks need a GPU. Run them in Colab with
+[`benchmark_suite_colab.ipynb`](notebooks/benchmark_suite_colab.ipynb), or with:
+
+```
+python -m minivllm.benchmarks fair live budget report --out results/my-run
+```
+
+Interrupted runs resume where they stopped. Live traffic is set relative to the static
+throughput measured on the same GPU, and the headline load was chosen before the run.
