@@ -1,0 +1,10 @@
+{"max_seqs": 32, "seed": 0, "seconds": 15.767033931999777, "gen_tokens": 35163, "gen_tok_per_s": 2230.159467636801, "vllm": "0.35.0"}
+{"max_seqs": 32, "seed": 1, "seconds": 16.445292401999723, "gen_tokens": 34731, "gen_tok_per_s": 2111.9113695890724, "vllm": "0.35.0"}
+{"max_seqs": 32, "seed": 2, "seconds": 15.574407916999917, "gen_tokens": 33957, "gen_tok_per_s": 2180.3076034071864, "vllm": "0.35.0"}
+{"max_seqs": 32, "seed": 3, "seconds": 16.90947839699993, "gen_tokens": 35829, "gen_tok_per_s": 2118.870798898017, "vllm": "0.35.0"}
+{"max_seqs": 32, "seed": 4, "seconds": 16.561084201000085, "gen_tokens": 35445, "gen_tok_per_s": 2140.2584257049766, "vllm": "0.35.0"}
+{"max_seqs": 128, "seed": 0, "seconds": 15.310140445999878, "gen_tokens": 35163, "gen_tok_per_s": 2296.713091824519, "vllm": "0.35.0"}
+{"max_seqs": 128, "seed": 1, "seconds": 14.35626010399983, "gen_tokens": 34731, "gen_tok_per_s": 2419.223373524942, "vllm": "0.35.0"}
+{"max_seqs": 128, "seed": 2, "seconds": 14.325849586000004, "gen_tokens": 33957, "gen_tok_per_s": 2370.3306248018002, "vllm": "0.35.0"}
+{"max_seqs": 128, "seed": 3, "seconds": 14.796041792999858, "gen_tokens": 35829, "gen_tok_per_s": 2421.526006837249, "vllm": "0.35.0"}
+{"max_seqs": 128, "seed": 4, "seconds": 14.186365863999981, "gen_tokens": 35445, "gen_tok_per_s": 2498.5257210902037, "vllm": "0.35.0"}

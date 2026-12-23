@@ -66,7 +66,7 @@ class PagedGPT2:
     def from_pretrained(cls, name: str, device="cuda", dtype=torch.float16):
         from transformers import GPT2LMHeadModel
 
-        hf = GPT2LMHeadModel.from_pretrained(name, torch_dtype=dtype).to(device)
+        hf = GPT2LMHeadModel.from_pretrained(name).to(device=device, dtype=dtype)
         sd = {k: v.detach() for k, v in hf.state_dict().items()}
         return cls(sd, hf.config.n_layer, hf.config.n_head, hf.config.layer_norm_epsilon)
 

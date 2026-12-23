@@ -17,7 +17,12 @@ of vLLM V1 / Sarathi.
 
 ``policy="static"`` is the baseline. It admits a batch only when nothing is running, and
 the whole batch then runs until its *longest* request finishes, so short requests leave
-their slots idle. That is how plain ``generate(batch)`` serving behaves.
+their slots idle. That is how plain ``generate(batch)`` serving behaves. The token budget
+does not limit the size of a static batch: up to ``max_seqs`` prompts are prefilled together.
+
+``policy="static-capped"`` is the earlier baseline, kept only to reproduce the first
+published numbers. There the token budget also capped admission, so a "32-sequence" static
+batch started with about 7 requests. It understates static batching.
 """
 
 from __future__ import annotations
@@ -40,7 +45,10 @@ class Sequence:
     table: list[int] = field(default_factory=list)
     hashes: list[int] = field(default_factory=list)
     n_cached: int = 0
+    arrival: float = 0.0
+    start_time: float | None = None  # first scheduled
     first_token_time: float | None = None
+    token_times: list[float] = field(default_factory=list)
     finish_time: float | None = None
 
     @property
@@ -59,6 +67,12 @@ class Stats:
     computed_tokens: int = 0
     prefix_hit_tokens: int = 0
     batch_sizes: list[int] = field(default_factory=list)
+    # wall time per part of a step; "model" includes waiting for the GPU to finish
+    seconds: dict[str, float] = field(
+        default_factory=lambda: dict(schedule=0.0, batch=0.0, model=0.0, update=0.0)
+    )
+    # one (sequences, new tokens, context tokens, model seconds) row per step
+    log: list[tuple[int, int, int, float]] = field(default_factory=list)
 
 
 class Engine:
@@ -75,6 +89,8 @@ class Engine:
         self.m, self.bs = model, block_size
         self.alloc = BlockAllocator(num_blocks, block_size, prefix_caching)
         model.allocate_pool(num_blocks, block_size)
+        if policy not in ("continuous", "static", "static-capped"):
+            raise ValueError(f"unknown policy {policy!r}")
         self.max_seqs, self.max_tokens, self.policy = max_seqs, max_tokens, policy
         self.waiting: list[Sequence] = []
         self.running: list[Sequence] = []
@@ -131,11 +147,13 @@ class Engine:
             plan.append((s, n))
             budget -= n
         admit = self.policy == "continuous" or not self.running
+        if self.policy == "static":  # a new batch is limited by max_seqs and memory only
+            budget = sum(len(s.tokens) for s in self.waiting[: self.max_seqs])
         while admit and self.waiting and budget > 0 and len(self.running) < self.max_seqs:
             s = self.waiting[0]
             self._reuse_prefix(s)
             n = min(len(s.tokens) - s.n_cached, budget)
-            if self.policy == "static" and n < len(s.tokens) - s.n_cached and plan:
+            if self.policy == "static-capped" and n < len(s.tokens) - s.n_cached and plan:
                 self._free(s)  # static batching prefills a request in one go
                 break
             if self._blocks_needed(s, s.n_cached + n) > self.alloc.num_free:
@@ -178,16 +196,26 @@ class Engine:
         )
 
     def step(self):
+        t0 = time.perf_counter()
         plan = self._schedule()
         if not plan:
             if self.waiting:
                 raise MemoryError("a single request does not fit in the KV pool")
             return
-        logits = self.m.forward(self._batch(plan))
+        t1 = time.perf_counter()
+        batch = self._batch(plan)
+        t2 = time.perf_counter()
+        # tolist() waits for the GPU, so ``now`` is when the tokens really exist
+        next_tokens = self.m.forward(batch).argmax(-1).tolist()
         now = time.perf_counter()
         self.stats.steps += 1
         self.stats.batch_sizes.append(len(plan))
-        for (s, n), lg in zip(plan, logits, strict=True):
+        self.stats.log.append(
+            (len(plan), sum(n for _, n in plan), sum(s.n_cached + n for s, n in plan), now - t2)
+        )
+        for (s, n), tok in zip(plan, next_tokens, strict=True):
+            if s.start_time is None:
+                s.start_time = t0
             s.n_cached += n
             self.stats.computed_tokens += n
             while len(s.hashes) < s.n_cached // self.bs:  # register newly full blocks
@@ -199,7 +227,8 @@ class Engine:
                 self.alloc.register(s.table[k], h)
                 s.hashes.append(h)
             if s.n_cached == len(s.tokens):  # context complete: emit a token
-                s.out.append(int(lg.argmax()))
+                s.out.append(tok)
+                s.token_times.append(now)
                 s.first_token_time = s.first_token_time or now
         for s, _ in plan:
             if s.done and s in self.running:
@@ -207,6 +236,11 @@ class Engine:
                 self._free(s)
                 self.running.remove(s)
                 self.finished.append(s)
+        sec = self.stats.seconds
+        sec["schedule"] += t1 - t0
+        sec["batch"] += t2 - t1
+        sec["model"] += now - t2
+        sec["update"] += time.perf_counter() - now
 
     def generate(self, requests: list[tuple[list[int], int]]) -> list[list[int]]:
         seqs = [Sequence(i, list(p), n) for i, (p, n) in enumerate(requests)]
@@ -214,6 +248,26 @@ class Engine:
         while self.waiting or self.running:
             self.step()
         return [s.out for s in seqs]
+
+    def serve(self, requests: list[tuple[list[int], int]], arrivals: list[float]):
+        """Live traffic: request i joins the queue ``arrivals[i]`` seconds after the start."""
+        if len(arrivals) != len(requests) or list(arrivals) != sorted(arrivals):
+            raise ValueError("need one arrival time per request, in order")
+        t0 = time.perf_counter()
+        seqs = [
+            Sequence(i, list(p), n, arrival=t0 + a)
+            for i, ((p, n), a) in enumerate(zip(requests, arrivals, strict=True))
+        ]
+        nxt = 0
+        while nxt < len(seqs) or self.waiting or self.running:
+            while nxt < len(seqs) and seqs[nxt].arrival <= time.perf_counter():
+                self.waiting.append(seqs[nxt])
+                nxt += 1
+            if self.waiting or self.running:
+                self.step()
+            else:
+                time.sleep(max(0.0, seqs[nxt].arrival - time.perf_counter()))
+        return seqs
 
 
 def reference_generate(model: PagedGPT2, prompt: list[int], n: int) -> list[int]:
