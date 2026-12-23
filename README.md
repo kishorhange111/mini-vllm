@@ -14,11 +14,11 @@ including under memory pressure that forces preemption.
 |---|---|
 | [`blocks.py`](src/minivllm/blocks.py) | KV memory as a pool of fixed-size blocks with reference counts. Each sequence has a block table, so memory grows one block at a time instead of reserving `max_len`. Full blocks are keyed by a hash of their tokens chained with the parent block's hash; a later prompt with the same prefix **reuses** them. Freed cached blocks are evicted LRU-first, and only after every uncached free block is gone |
 | [`model.py`](src/minivllm/model.py) | GPT-2 on a **ragged batch**. All new tokens of all sequences (prefill chunks and single decode tokens) are flattened into one matrix, so the projections and MLP are one large matmul per layer. K/V are written straight into pool slots. Attention gathers each sequence's context through its block table, with decode and prefill sequences attended as separate groups so short queries aren't padded to long ones |
-| [`engine.py`](src/minivllm/engine.py) | The scheduler. Each step gives every sequence `len(tokens) − n_cached` tokens, capped by a token budget, which treats prefill and decode alike as in vLLM V1 / Sarathi. Running sequences go first. If one needs a block and none is free, the *newest* running sequence is **preempted** (blocks freed, recomputed later, often from the prefix cache). Then waiting sequences are admitted FCFS. `policy="static"` is the baseline: a batch is admitted only when the previous one has finished entirely |
+| [`engine.py`](src/minivllm/engine.py) | The scheduler. Each step gives every sequence `len(tokens) − n_cached` tokens, capped by a token budget, which treats prefill and decode alike as in vLLM V1 / Sarathi. Running sequences go first. If one needs a block and none is free, the *newest* running sequence is **preempted** (blocks freed, recomputed later, often from the prefix cache). Then waiting sequences are admitted FCFS. `policy="static"` is the baseline: a batch is admitted only when the previous one has finished entirely, and it may fill every slot |
 
 ## Tests
 
-There are 9, on CPU, with a random GPT-2 in float64. They check:
+They run on CPU, with a random GPT-2 in float64. They check:
 - paged, chunked prefill plus decode equals a plain causal forward;
 - **engine output equals sequential greedy decoding for 20 mixed requests** under four
   configurations: ample memory, a pool small enough to force preemption and chunking (the
@@ -28,51 +28,66 @@ There are 9, on CPU, with a random GPT-2 in float64. They check:
 - with one long request among short ones, continuous batching needs fewer steps than
   static batching;
 - allocator reference counts, LRU eviction order and the free/used invariant;
+- a static batch fills every slot whatever the token budget, and the next batch waits for it;
+- live serving produces the same tokens, with consistent timestamps;
 - a request larger than the whole pool raises instead of hanging.
-
-## Benchmark ([`bench.py`](src/minivllm/bench.py))
-
-GPT-2 (124M), fp16, on a T4. There are 256 requests arriving at once, with prompts of 16–512
-tokens and outputs of 16–256 tokens. The configurations are:
-- static batching (32 sequences);
-- continuous batching (32 and 128 sequences);
-- continuous batching with a 4× smaller KV pool (memory-bound, so it preempts);
-- a shared 256-token system prompt with prefix caching off and on.
-
-Reported for each: generated tokens/s, mean and p90 latency, time to first token, mean
-running batch, preemptions and prefix-cache hits.
-
-```
-pytest -q                               # 9 tests, CPU
-python -m minivllm.bench --out results  # GPU, resumable (runs.jsonl)
-```
 
 ## Results (Tesla T4, Colab)
 
-The table and raw rows are in [`results/`](results/). All configurations do identical work:
-256 requests and the same generated tokens.
+![Slot timeline of static and continuous batching](results/suite-T4/slots.gif)
 
-| workload | policy | max seqs | KV blocks | prefix cache | tok/s | latency mean / p90 (s) | TTFT (s) | mean batch | preempt | tokens through the model |
-|---|---|---|---|---|---|---|---|---|---|---|
-| random | static | 32 | 4096 | – | 356 | 49.3 / 88.5 | 47.7 | 4.1 | 0 | 105,058 |
-| random | continuous | 32 | 4096 | – | 1468 | 12.7 / 21.9 | 9.9 | 28.9 | 0 | 105,058 |
-| random | continuous | 128 | 4096 | – | **1838** | 12.1 / 18.0 | 4.4 | 80.7 | 0 | 105,058 |
-| random | continuous | 128 | 1024 | – | 1568 | 12.2 / 20.8 | 8.5 | 39.7 | 84 | 126,764 |
-| shared prefix | continuous | 128 | 4096 | off | 1488 | 15.3 / 23.2 | 6.1 | 79.8 | 21 | 161,924 |
-| shared prefix | continuous | 128 | 4096 | on | 1677 | 13.4 / 20.4 | 4.6 | 84.5 | 0 | 88,935 |
+GPT-2 (124M), fp16. Each workload has 256 requests with prompts of 16–512 tokens and
+outputs of 16–256. Throughput rows are means over 5 random workloads with all requests
+waiting at the start, ± 95% confidence intervals.
 
-What the numbers show:
-- **Continuous batching is 4.1× faster than static batching at the same 32-sequence limit**
-  (1468 vs 356 tok/s). A static batch runs until its longest output finishes, so its slots
-  sit idle: its mean running batch is 4.1 of 32. Continuous batching refills a slot the
-  step it frees, which keeps the mean at 28.9. Mean latency falls from 49 s to 13 s.
-- Raising the limit to 128 sequences adds another 25% (1838 tok/s) and cuts time to first
-  token from 9.9 s to 4.4 s.
-- **A 4× smaller KV pool causes 84 preemptions.** Preempted sequences free their blocks and
-  recompute their tokens later, which puts 21% more tokens through the model (126,764 vs
-  105,058). Throughput drops 15%, to 1568 tok/s, and time to first token nearly doubles.
-- **Prefix caching on a shared 256-token system prompt puts 45% fewer tokens through the
-  model** (88,935 vs 161,924), and 64,000 tokens are served from the cache. Throughput rises 13% and
-  time to first token falls from 6.1 s to 4.6 s. Without caching, each request holds its
-  own copy of the prefix's KV blocks, and the pool runs short (21 preemptions). With
-  sharing it doesn't (0).
+| config | tok/s | mean batch | mean latency (s) | preemptions |
+|---|---|---|---|---|
+| static, 32 slots | 1305 ± 15 | 17.7 | 13.7 | 0 |
+| continuous, 32 slots | 1574 ± 34 | 28.7 | 11.6 | 0 |
+| continuous, 128 slots | **2035 ± 24** | 81.0 | 10.7 | 0 |
+| continuous, 128 slots, 4× smaller KV pool | 1744 ± 16 | 39.9 | 10.9 | 86 |
+| shared 256-token prompt, prefix cache off | 1599 ± 24 | 74.8 | 13.4 | 21 |
+| shared 256-token prompt, prefix cache on | 1798 ± 39 | 78.9 | 11.7 | 0 |
+
+- **Continuous batching gives 1.21× ± 0.02 the throughput of static batching at 32 slots.**
+  It needs 38% fewer steps, because slot occupancy rises from 55% to 90%, but each fuller
+  step takes 35% longer.
+- **The larger gain is time to first token.** With Poisson arrivals at 75% of static
+  capacity (7.2 requests/s), p99 falls from 3.34 s to 0.04 s, since a new request no longer
+  waits for a batch to drain. The cost is p99 inter-token latency: 18 ms becomes 22 ms.
+- **Prefix caching computes 46% fewer tokens and raises throughput 12%.**
+- **A 4× smaller KV pool** causes 86 preemptions on average and costs 14% of throughput.
+- **Against vLLM 0.35.0**, with the same requests and limits, mini-vllm reaches 73 ± 2% of
+  the throughput at 32 slots and 85 ± 4% at 128.
+- **The token budget** (256 to 4,096) made little difference at the load tested.
+
+All tables are in [`summary.md`](results/suite-T4/summary.md), and the raw rows, with every
+request's timings, in [`runs.jsonl.gz`](results/suite-T4/runs.jsonl.gz).
+
+### Correction
+
+An earlier version of this README said continuous batching was 4.1× faster. The static
+baseline behind that number was too weak: the token budget meant for chunked prefill also
+capped admission, so batches started with about 7 requests instead of 32 and averaged 4.1
+running. `policy="static-capped"` reproduces it (364 tok/s). Those results are kept in
+[`results/first-run`](results/first-run).
+
+### Limits of these numbers
+
+- One small model on one GPU, with synthetic prompts and fixed output lengths.
+- Live-traffic percentiles pool 3 workloads (768 requests per point).
+- In the first workload at 50% load, steps ran about 4× slower than usual for both policies,
+  probably a temporary slowdown of the Colab machine. It inflates that row's p99 values.
+
+## Run it
+
+Open [`notebooks/benchmark_suite_colab.ipynb`](notebooks/benchmark_suite_colab.ipynb) in
+Colab and run all cells, or:
+
+```
+pytest -q                                                     # CPU
+python -m minivllm.suite fair live budget report --out results/my-run   # GPU, resumable
+```
+
+[`suite.py`](src/minivllm/suite.py) describes each benchmark. Live-traffic rates are set from
+the static capacity measured on the same GPU, and the headline load was fixed before the run.
