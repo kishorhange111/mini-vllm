@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "mini-vllm"
 version = "0.1.0"
-description = "An LLM serving engine from scratch: paged KV-cache block allocator with prefix caching, continuous-batching scheduler with preemption, batched paged attention on GPT-2; throughput vs static batching on a T4."
+description = "A small LLM serving engine: paged KV cache, prefix caching and continuous batching for GPT-2"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
