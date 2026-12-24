@@ -89,6 +89,29 @@ def test_request_larger_than_the_pool_is_rejected(model):
         Engine(model, num_blocks=2, block_size=4).generate([(list(range(20)), 2)])
 
 
+@pytest.mark.parametrize("api", ["generate", "serve"])
+def test_oversized_request_rejects_whole_batch_before_admission(model, greedy, api):
+    engine = Engine(model, num_blocks=2, block_size=4)
+    prompt = list(range(6))
+    requests = [([1], 1), (prompt, 4)]  # the second request needs 9 KV slots
+    with pytest.raises(MemoryError, match="a single request does not fit in the KV pool"):
+        if api == "generate":
+            engine.generate(requests)
+        else:
+            engine.serve(requests, [0.0, 0.01])
+
+    assert not engine.scheduler.has_work
+    assert not engine.stats.steps
+    assert engine.alloc.num_free == engine.alloc.num_blocks
+
+    # The last output token needs no KV slot, so this request fits exactly.
+    if api == "generate":
+        output = engine.generate([(prompt, 3)])[0]
+    else:
+        output = engine.serve([(prompt, 3)], [0.0])[0].out
+    assert output == greedy(prompt, 3)
+
+
 def test_bad_arguments_are_rejected(model, make_requests):
     with pytest.raises(ValueError, match="statik"):
         Engine(model, num_blocks=8, policy="statik")

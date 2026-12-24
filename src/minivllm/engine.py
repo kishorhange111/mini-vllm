@@ -50,8 +50,16 @@ class Engine:
         self.stats = Stats()
         model.allocate_pool(num_blocks, block_size)
 
+    def _validate_capacity(self, requests: list[Request]):
+        capacity = self.alloc.num_blocks * self.alloc.block_size
+        for prompt, max_new in requests:
+            # The last generated token is returned without being fed back into the model.
+            if len(prompt) + max(0, max_new - 1) > capacity:
+                raise MemoryError("a single request does not fit in the KV pool")
+
     def generate(self, requests: list[Request]) -> list[list[int]]:
         """Greedy completions for requests that are all waiting at the start."""
+        self._validate_capacity(requests)
         seqs = [Sequence(list(prompt), n) for prompt, n in requests]
         self.scheduler.waiting.extend(seqs)
         while self.scheduler.has_work:
@@ -62,6 +70,7 @@ class Engine:
         """Live traffic: request i joins the queue ``arrivals[i]`` seconds after the start."""
         if len(arrivals) != len(requests) or list(arrivals) != sorted(arrivals):
             raise ValueError("need one arrival time per request, in order")
+        self._validate_capacity(requests)
         start = time.perf_counter()
         seqs = [
             Sequence(list(prompt), n, arrival=start + t)
