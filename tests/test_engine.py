@@ -89,6 +89,20 @@ def test_request_larger_than_the_pool_is_rejected(model):
         Engine(model, num_blocks=2, block_size=4).generate([(list(range(20)), 2)])
 
 
+@pytest.mark.parametrize("max_new", [0, -1])
+@pytest.mark.parametrize("api", ["generate", "serve"])
+def test_nonpositive_generation_length_rejected_before_admission(model, api, max_new):
+    engine = Engine(model, num_blocks=2, block_size=4)
+    requests = [([1], 1), ([2], max_new)]
+    with pytest.raises(ValueError, match="max_new must be positive"):
+        if api == "generate":
+            engine.generate(requests)
+        else:
+            engine.serve(requests, [0.0, 0.01])
+    assert not engine.scheduler.has_work
+    assert not engine.stats.steps
+
+
 def test_bad_arguments_are_rejected(model, make_requests):
     with pytest.raises(ValueError, match="statik"):
         Engine(model, num_blocks=8, policy="statik")

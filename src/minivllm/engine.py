@@ -15,6 +15,12 @@ from .scheduler import Plan, Scheduler, Sequence
 Request = tuple[list[int], int]  # prompt, number of tokens to generate
 
 
+def _validate_requests(requests: list[Request]) -> None:
+    for _, max_new in requests:
+        if max_new <= 0:
+            raise ValueError("max_new must be positive")
+
+
 @dataclass
 class Stats:
     # one (sequences, new tokens, context tokens, model seconds) row per step
@@ -52,6 +58,7 @@ class Engine:
 
     def generate(self, requests: list[Request]) -> list[list[int]]:
         """Greedy completions for requests that are all waiting at the start."""
+        _validate_requests(requests)
         seqs = [Sequence(list(prompt), n) for prompt, n in requests]
         self.scheduler.waiting.extend(seqs)
         while self.scheduler.has_work:
@@ -62,6 +69,7 @@ class Engine:
         """Live traffic: request i joins the queue ``arrivals[i]`` seconds after the start."""
         if len(arrivals) != len(requests) or list(arrivals) != sorted(arrivals):
             raise ValueError("need one arrival time per request, in order")
+        _validate_requests(requests)
         start = time.perf_counter()
         seqs = [
             Sequence(list(prompt), n, arrival=start + t)
