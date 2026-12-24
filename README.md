@@ -59,10 +59,58 @@ waiting at the start, ± 95% confidence intervals.
 - **A 4× smaller KV pool** causes 86 preemptions on average and costs 14% of throughput.
 - **Against vLLM 0.35.0**, with the same requests and limits, mini-vllm reaches 73 ± 2% of
   the throughput at 32 slots and 85 ± 4% at 128.
-- **The token budget** (256 to 4,096) made little difference at the load tested.
+- **The token budget** (256 to 4,096) made little difference with these prompts of up to 512
+  tokens. Longer ones are in the follow-up tests.
 
 All tables are in [`summary.md`](results/suite-T4/summary.md), and the raw rows, with every
 request's timings, in [`runs.jsonl.gz`](results/suite-T4/runs.jsonl.gz).
+
+## Follow-up tests
+
+I posted the results above and people asked what happens with long prompts, skewed outputs and a
+nearly full server. Same T4, 32 slots, 3 random workloads per row.
+
+**Long prompts.** One request in five gets a long prompt, the rest have 16–128 tokens. Computing a
+long prompt in one step holds up everyone who is already streaming. Chunking spreads it over
+several steps, here 256 tokens at a time.
+
+| long prompt | p99.9 gap between tokens, no chunking | chunked | long prompt's median TTFT, no chunking | chunked |
+|---|---|---|---|---|
+| 512 tokens | 21 ms | 22 ms | 23 ms | 55 ms |
+| 1,024 tokens | 29 ms | 23 ms | 30 ms | 93 ms |
+| 2,048 tokens | 58 ms | 25 ms | 56 ms | 166 ms |
+| 4,096 tokens | **160 ms** | **32 ms** | 157 ms | 320 ms |
+
+p99 misses this completely: at 4,096 tokens it is 28 ms with or without chunking. Only 0.4% of the gaps are long, but they hit 42% of the short requests, which freeze for
+more than 100 ms at least once. With chunking none do. The price is a slower first token, also for
+short requests queued behind the chunks (p99 goes from 167 to 376 ms).
+
+**Skewed outputs.** The gain from continuous batching depends on how uneven the outputs are. The
+mean is about 136 tokens in every row.
+
+| output lengths | static | continuous | speedup |
+|---|---|---|---|
+| all equal | 1938 tok/s | 1920 tok/s | 0.99× |
+| uniform, 16–256 | 1343 tok/s | 1629 tok/s | 1.21× |
+| skewed, up to 1,024 | 461 tok/s | 1116 tok/s | 2.43× (2.1–2.7×) |
+
+With equal outputs there is nothing to gain. With skewed ones, a static batch waits for its longest
+request and averages 5 of 32 slots.
+
+**Close to capacity.** At 80% of what continuous batching sustains, p99 time to first token is
+48 ms. At 95% it is 1.3 s, and between 0.6 and 1.4 s in the individual runs. The median barely
+moves (26 to 31 ms).
+
+**Prefix caching under live traffic.** With a shared 256-token prefix it saves 43% of the tokens,
+but p99 time to first token only drops from 48 to 39 ms at 75% load. Probably
+because prompts are cheap to compute on a model this small, so there isn't much to save.
+
+GPT-2 stops at 1,024 positions, so longer sequences reuse its position embeddings. That makes their
+text meaningless but doesn't change the work per token. In the 4,096-token test only about three
+other requests were running at a time, and a busier server could look different.
+
+Full tables: [long prompts](results/long-prompts-T4/summary.md),
+[the rest](results/followups-T4/summary.md).
 
 ### Correction
 
@@ -92,10 +140,13 @@ force preemption, with static batching, and without the prefix cache. They also 
 published tables from the raw data.
 
 The benchmarks need a GPU. Run them in Colab with
-[`benchmark_suite_colab.ipynb`](notebooks/benchmark_suite_colab.ipynb), or with:
+[`benchmark_suite_colab.ipynb`](notebooks/benchmark_suite_colab.ipynb) and
+[`followups_colab.ipynb`](notebooks/followups_colab.ipynb), or with:
 
 ```
 python -m minivllm.benchmarks fair live budget report --out results/my-run
+python -m minivllm.benchmarks.long_prompts --out results/my-long-prompts
+python -m minivllm.benchmarks.followups --out results/my-followups
 ```
 
 Interrupted runs resume where they stopped. Live traffic is set relative to the static
